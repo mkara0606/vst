@@ -33,6 +33,109 @@ static double detectHz (const float* x, int len, double sr)
 }
 
 //==============================================================================
+// 取り込んだ音源 1 つ分（ルートキーと、先頭の無音をスキップする位置を持つ）
+struct MySound : public SynthesiserSound
+{
+    MySound (AudioBuffer<float>&& d, double r, int rn, int ts) : data (std::move (d)), sr (r), root (rn), trimStart (ts) {}
+    bool appliesToNote (int) override { return true; }
+    bool appliesToChannel (int) override { return true; }
+    AudioBuffer<float> data;
+    double sr;
+    int root, trimStart;
+};
+
+// 通常再生（速度＝ピッチ）と、長さ維持モード（グラニュラー方式：再生位置は原速で進め、音程だけ変える）の両対応ボイス
+class KeepLenVoice : public SynthesiserVoice
+{
+public:
+    using P = std::atomic<float>*;
+    KeepLenVoice (P a, P r, P k, P t) : pAtk (a), pRel (r), pKeep (k), pTrim (t) {}
+    bool canPlaySound (SynthesiserSound* s) override { return dynamic_cast<MySound*> (s) != nullptr; }
+
+    void startNote (int note, float vel, SynthesiserSound* s, int) override
+    {
+        snd = dynamic_cast<MySound*> (s);
+        const double outSr = getSampleRate();
+        srcStep = snd->sr / outSr;
+        ratio = std::pow (2.0, (note - snd->root) / 12.0) * srcStep;
+        keep = pKeep->load() > 0.5f && note != snd->root;
+        head = pTrim->load() > 0.5f ? snd->trimStart : 0;
+        pos = head;
+        gain = vel;
+        G = jmax (256, ((int) (outSr * 0.06)) & ~1);
+        for (int k = 0; k < 2; ++k) { phase[k] = k * (G / 2); gpos[k] = head; }
+        adsr.setSampleRate (outSr);
+        adsr.setParameters ({ pAtk->load(), 0.0f, 1.0f, pRel->load() });
+        adsr.noteOn();
+    }
+
+    void stopNote (float, bool allowTailOff) override
+    {
+        if (allowTailOff) { adsr.setParameters ({ pAtk->load(), 0.0f, 1.0f, pRel->load() }); adsr.noteOff(); }
+        else finish();
+    }
+    void pitchWheelMoved (int) override {}
+    void controllerMoved (int, int) override {}
+
+    void renderNextBlock (AudioBuffer<float>& out, int start, int num) override
+    {
+        if (snd == nullptr) return;
+        const int len = snd->data.getNumSamples();
+        for (int i = 0; i < num; ++i)
+        {
+            float l = 0, r = 0;
+            if (! keep)
+            {
+                if (pos >= len) { finish(); break; }
+                read (pos, l, r);
+                pos += ratio;
+            }
+            else
+            {
+                if (head >= len) { finish(); break; }
+                for (int k = 0; k < 2; ++k)
+                {
+                    const float w = 0.5f - 0.5f * std::cos (MathConstants<float>::twoPi * (float) phase[k] / (float) G);
+                    float a, b;
+                    read (gpos[k], a, b);
+                    l += w * a; r += w * b;
+                    gpos[k] += ratio;
+                    if (++phase[k] >= G) { phase[k] = 0; gpos[k] = head; }
+                }
+                head += srcStep;
+            }
+            const float e = adsr.getNextSample() * gain;
+            if (! adsr.isActive()) { finish(); break; }
+            out.addSample (0, start + i, l * e);
+            if (out.getNumChannels() > 1) out.addSample (1, start + i, r * e);
+        }
+    }
+
+private:
+    void finish() { adsr.reset(); clearCurrentNote(); snd = nullptr; }
+
+    void read (double p, float& l, float& r) const
+    {
+        auto& d = snd->data;
+        const int n = d.getNumSamples();
+        const int i = (int) p;
+        if (p < 0 || i >= n) { l = r = 0; return; }
+        const float f = (float) (p - i);
+        auto sm = [&] (int ch) { auto* x = d.getReadPointer (ch); const float a = x[i]; const float b = (i + 1 < n) ? x[i + 1] : 0.0f; return a + f * (b - a); };
+        l = sm (0);
+        r = d.getNumChannels() > 1 ? sm (1) : l;
+    }
+
+    P pAtk, pRel, pKeep, pTrim;
+    MySound* snd = nullptr;
+    ADSR adsr;
+    double srcStep = 1, ratio = 1, head = 0, pos = 0, gpos[2] {};
+    int G = 2048, phase[2] {};
+    bool keep = false;
+    float gain = 1;
+};
+
+//==============================================================================
 class Mp3SamplerProcessor : public AudioProcessor, public ChangeBroadcaster
 {
 public:
@@ -46,7 +149,9 @@ public:
         libDir = File::getSpecialLocation (File::userApplicationDataDirectory).getChildFile ("Mp3Sampler").getChildFile ("library");
         libDir.createDirectory();
         scanLibrary();
-        for (int i = 0; i < 16; ++i) synth.addVoice (new SamplerVoice());
+        for (int i = 0; i < 16; ++i)
+            synth.addVoice (new KeepLenVoice (apvts.getRawParameterValue ("attack"), apvts.getRawParameterValue ("release"),
+                                              apvts.getRawParameterValue ("keeplen"), apvts.getRawParameterValue ("trim")));
         if (! library.isEmpty()) loadSound (library.getReference (0).file);
     }
 
@@ -86,8 +191,20 @@ public:
         if (en == nullptr) return false;
         std::unique_ptr<AudioFormatReader> rd (fm.createReaderFor (libDir.getChildFile (file)));
         if (rd == nullptr) return false;
-        BigInteger all; all.setRange (0, 128, true);
-        ReferenceCountedObjectPtr<SamplerSound> s (new SamplerSound (File (file).getFileNameWithoutExtension(), *rd, all, en->root, 0.0, 0.1, 120.0));
+        const int n = (int) jmin<int64> (rd->lengthInSamples, (int64) (rd->sampleRate * 120.0));
+        AudioBuffer<float> buf (jmin (2, (int) rd->numChannels), n);
+        rd->read (&buf, 0, n, 0, true, true);
+        // 最初の音（-48dB超）が出る位置を探す。アタックを削らないよう3ms手前から再生
+        int ts = 0;
+        for (; ts < n; ++ts)
+        {
+            bool hit = false;
+            for (int c = 0; c < buf.getNumChannels(); ++c)
+                if (std::abs (buf.getSample (c, ts)) > 0.004f) { hit = true; break; }
+            if (hit) break;
+        }
+        ts = ts >= n ? 0 : jmax (0, ts - (int) (rd->sampleRate * 0.003));
+        ReferenceCountedObjectPtr<MySound> s (new MySound (std::move (buf), rd->sampleRate, en->root, ts));
         {
             const ScopedLock sl (lock);
             synth.clearSounds();
@@ -135,14 +252,6 @@ public:
         buf.clear();
         keyboardState.processNextMidiBuffer (midi, 0, buf.getNumSamples(), true);
         const ScopedLock sl (lock);
-        if (sound != nullptr)
-        {
-            ADSR::Parameters ep;
-            ep.attack = apvts.getRawParameterValue ("attack")->load();
-            ep.decay = 0.0f; ep.sustain = 1.0f;
-            ep.release = apvts.getRawParameterValue ("release")->load();
-            sound->setEnvelopeParameters (ep);
-        }
         synth.renderNextBlock (buf, midi, 0, buf.getNumSamples());
         buf.applyGain (apvts.getRawParameterValue ("gain")->load());
     }
@@ -182,6 +291,8 @@ private:
         l.add (std::make_unique<AudioParameterFloat> ("gain", "Gain", NormalisableRange<float> (0.0f, 2.0f, 0.01f), 0.8f));
         l.add (std::make_unique<AudioParameterFloat> ("attack", "Attack", NormalisableRange<float> (0.0f, 2.0f, 0.001f, 0.4f), 0.0f));
         l.add (std::make_unique<AudioParameterFloat> ("release", "Release", NormalisableRange<float> (0.0f, 5.0f, 0.001f, 0.4f), 0.1f));
+        l.add (std::make_unique<AudioParameterBool> ("trim", "Trim Silence", true));
+        l.add (std::make_unique<AudioParameterBool> ("keeplen", "Keep Length", true));
         return l;
     }
 
@@ -230,7 +341,7 @@ private:
     AudioFormatManager fm;
     Synthesiser synth;
     CriticalSection lock;
-    ReferenceCountedObjectPtr<SamplerSound> sound;
+    ReferenceCountedObjectPtr<MySound> sound;
     Array<Entry> library;
     File libDir;
     String currentFile;
@@ -242,6 +353,7 @@ class Mp3SamplerEditor : public AudioProcessorEditor, public FileDragAndDropTarg
 {
 public:
     using SA = AudioProcessorValueTreeState::SliderAttachment;
+    using BA = AudioProcessorValueTreeState::ButtonAttachment;
 
     explicit Mp3SamplerEditor (Mp3SamplerProcessor& p)
         : AudioProcessorEditor (&p), proc (p), keyboard (p.keyboardState, MidiKeyboardComponent::horizontalKeyboard)
@@ -260,6 +372,10 @@ public:
         keyboard.setAvailableRange (36, 96);
         keyboard.setKeyWidth (18.0f);
         addAndMakeVisible (keyboard);
+        addAndMakeVisible (trimBtn);  trimBtn.setButtonText (T8 ("最初の無音を自動カット"));
+        addAndMakeVisible (keepBtn);  keepBtn.setButtonText (T8 ("ピッチを変えても長さを保つ"));
+        btnAtt[0] = std::make_unique<BA> (proc.apvts, "trim", trimBtn);
+        btnAtt[1] = std::make_unique<BA> (proc.apvts, "keeplen", keepBtn);
 
         const char* ids[] = { "gain", "attack", "release" };
         const char* labs[] = { "Gain", "Attack", "Release" };
@@ -295,7 +411,7 @@ public:
 
         proc.addChangeListener (this);
         refresh();
-        setSize (520, 360);
+        setSize (520, 420);
     }
     ~Mp3SamplerEditor() override { proc.removeChangeListener (this); }
 
@@ -366,6 +482,9 @@ public:
             lb[i].setBounds (row.removeFromLeft (70));
             sl[i].setBounds (row);
         }
+        a.removeFromTop (4);
+        trimBtn.setBounds (a.removeFromTop (26));
+        keepBtn.setBounds (a.removeFromTop (26));
         a.removeFromTop (8);
         keyboard.setBounds (a);
     }
@@ -377,6 +496,8 @@ private:
     Slider rootSlider, sl[3];
     Label rootLabel, status, lb[3];
     std::unique_ptr<SA> att[3];
+    std::unique_ptr<BA> btnAtt[2];
+    ToggleButton trimBtn, keepBtn;
     MidiKeyboardComponent keyboard;
     std::unique_ptr<FileChooser> chooser;
     Rectangle<int> dropArea;
